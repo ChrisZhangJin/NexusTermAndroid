@@ -162,7 +162,7 @@ private val SwipeCommit = 40.dp
 internal enum class StickyModifier { CTRL, ALT }
 
 /** Caps that open something of the app's own instead of sending bytes. */
-internal enum class BarAction { HISTORY, COMPOSE }
+internal enum class BarAction { HISTORY, COMPOSE, NEWLINE }
 
 /**
  * One cap. Exactly one of [payload]/[sticky]/[action] is set: the sticky
@@ -187,6 +187,9 @@ private val ROW_ONE = listOf(
     KeyDef("↑", "\u001b[A"),
     KeyDef("END", "\u001b[F"),
     KeyDef("ENTER", "\r"),
+    // 换行：Claude Code / Codex 这类 TUI 里是 `ESC \r`（插入换行而不提交），shell / vim 里
+    // 退回回车，见 AiCli.kt 的 wantsMetaEnter。手机上没有 Shift+Enter，只能给一个键。
+    KeyDef("⇧⏎", action = BarAction.NEWLINE),
 )
 
 private val ROW_TWO = listOf(
@@ -342,8 +345,12 @@ class TerminalKeyBarState internal constructor(handle: TerminalHandle) {
      */
     private var writeSeq = 0
 
-    /** What [TerminalTabsPager] subtracts from the terminal's height. */
-    val reservedHeight: Dp get() = if (reserved) TerminalKeyBarHeight else 0.dp
+    /**
+     * What [TerminalTabsPager] subtracts from the terminal's height. With the
+     * bar away the status footer (StatusFooter.kt) takes the bottom instead:
+     * the two share one slot, so the terminal never loses both at once.
+     */
+    val reservedHeight: Dp get() = if (reserved) TerminalKeyBarHeight else StatusFooterHeight
 
     /** Opens the command-history panel; wired by the pager, which owns the sheet. */
     internal var onHistory: () -> Unit = {}
@@ -359,6 +366,13 @@ class TerminalKeyBarState internal constructor(handle: TerminalHandle) {
         }
         if (key.action == BarAction.COMPOSE) {
             onCompose()
+            return
+        }
+        if (key.action == BarAction.NEWLINE) {
+            handle.sendNewline()
+            writeSeq++
+            ctrlArmed = false
+            altArmed = false
             return
         }
         val sticky = key.sticky

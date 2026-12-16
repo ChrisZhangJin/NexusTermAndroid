@@ -351,6 +351,50 @@ class TerminalHandle internal constructor(
         webView.evaluateJavascript("window.NexusTerm && window.NexusTerm.sendKeyBase64('DQ==');", null)
     }
 
+    /**
+     * 「换行」：在 Claude Code / Codex 这类 TUI 里发 `ESC \r`（它们的「插入换行」），在 shell /
+     * vim 里退回普通回车，见 [wantsMetaEnter]。页面还没推过快照时按回车处理。
+     */
+    fun sendNewline() {
+        val meta = screen?.let(::wantsMetaEnter) == true
+        val b64 = if (meta) "Gw0=" else "DQ=="
+        webView.evaluateJavascript("window.NexusTerm && window.NexusTerm.sendKeyBase64('$b64');", null)
+    }
+
+    // ---- 状态栏（键栏底部那一行，见 StatusFooter.kt） ----
+
+    /** 页面最近推来的屏幕快照（index.html 的 reportScreen），只在主线程读写。 */
+    internal var screen: ScreenSnap? = null
+        private set
+
+    /** 前台的 AI 编程 CLI 和它的状态；没有就是 null。 */
+    internal var aiCli by mutableStateOf<AiCliStatus?>(null)
+        private set
+
+    internal fun onScreen(snap: ScreenSnap) {
+        webView.post {
+            screen = snap
+            aiCli = AiCli.classify(snap)
+        }
+    }
+
+    /** 最近一次链路脉搏（服务端 keepalive，或一次成功的资源采集）的 elapsedRealtime。 */
+    var lastPulseAt by mutableStateOf<Long?>(null)
+        private set
+
+    /** 那次脉搏是不是资源采集带来的（不发 keepalive 的服务器上它是唯一的证据）。 */
+    var pulseFromStats by mutableStateOf(false)
+        private set
+
+    /** 主线程调用。 */
+    fun notePulse(fromStats: Boolean) {
+        lastPulseAt = SystemClock.elapsedRealtime()
+        pulseFromStats = fromStats
+    }
+
+    /** 远端资源（MainActivity 的资源采集循环写入，只采当前标签）。 */
+    internal var stats by mutableStateOf<HostStats?>(null)
+
     fun clearScreen() {
         webView.evaluateJavascript("window.NexusTerm && window.NexusTerm.clearScreen();", null)
     }
@@ -617,6 +661,22 @@ fun createTerminal(
                 @JavascriptInterface
                 fun onInputLine(known: Boolean, text: String, top: Float, bottom: Float) {
                     lineSink.onInputLine(if (known) TerminalHandle.InputLine(text, top, bottom) else null)
+                }
+
+                // 屏幕快照（AI CLI 状态 / 换行键），见 index.html 的 reportScreen。
+                @JavascriptInterface
+                fun onScreen(json: String) {
+                    val snap = runCatching {
+                        val o = JSONObject(json)
+                        val arr = o.optJSONArray("lines")
+                        ScreenSnap(
+                            cursorHidden = o.optBoolean("hidden"),
+                            altScreen = o.optBoolean("alt"),
+                            before = o.optString("before"),
+                            lines = List(arr?.length() ?: 0) { arr!!.optString(it) },
+                        )
+                    }.getOrNull() ?: return
+                    lineSink.onScreen(snap)
                 }
 
                 // 查找命中数：画高亮是延时的，页面算完才推过来（NexusTerm.find）。

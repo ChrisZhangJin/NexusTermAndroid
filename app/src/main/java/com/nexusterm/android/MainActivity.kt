@@ -31,6 +31,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -81,6 +82,7 @@ import com.nexusterm.android.ui.ShortcutBindings
 import com.nexusterm.android.ui.ShortcutGroup
 import com.nexusterm.android.ui.ShortcutHost
 import com.nexusterm.android.ui.TerminalHandle
+import com.nexusterm.android.ui.HostStats
 import com.nexusterm.android.ui.TerminalTab
 import com.nexusterm.android.ui.TerminalTabsPager
 import com.nexusterm.android.ui.createTerminal
@@ -170,6 +172,8 @@ private const val SGR_YELLOW = "33"
  */
 private const val PROBE_FIRST_DELAY_MS = 3_000L
 private const val PROBE_INTERVAL_MS = 10_000L
+/** 状态栏资源的刷新间隔（与桌面版一致）。 */
+private const val STATS_INTERVAL_MS = 5_000L
 
 /**
  * 按住长按时允许「重复触发」的快捷键动作：切标签、调字号这类「按一次一档、按住连续走」
@@ -491,7 +495,10 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                             },
-                            onPulseCallback = { /* hook up a heartbeat indicator later */ },
+                            // 服务端 keepalive → 状态栏的心跳。回调在 tokio 线程上，状态要回主线程写。
+                            onPulseCallback = { _ ->
+                                lifecycleScope.launch(Dispatchers.Main) { live.terminal?.notePulse(fromStats = false) }
+                            },
                             onClosedCallback = { sessionId, reason ->
                                 // Compose state + the terminal writes below are
                                 // both main-thread-only too.
@@ -815,6 +822,10 @@ class MainActivity : ComponentActivity() {
                                 // so its scrollback) for the whole retry ladder; reading
                                 // `tabTitle` here is what gets "（重连中 3/10）" onto its
                                 // switcher card without widening [TerminalTab].
+                                // 状态栏的远端资源：只采当前标签，切标签 / 掉线 / 重连换会话时重启。
+                                LaunchedEffect(live.tabId, live.liveSessionId, live.state) {
+                                    if (live.state == LinkState.CONNECTED) statsLoop(live)
+                                }
                                 TerminalTabsPager(
                                     modifier = Modifier.fillMaxSize(),
                                     tabs = liveSessions.mapNotNull { session ->
@@ -824,6 +835,7 @@ class MainActivity : ComponentActivity() {
                                                 title = session.tabTitle,
                                                 name = session.shownName,
                                                 handle = it,
+                                                link = session.state.toTabStatus(),
                                             )
                                         }
                                     },
@@ -1095,6 +1107,37 @@ class MainActivity : ComponentActivity() {
                 }
             }
             delay(PROBE_INTERVAL_MS)
+        }
+    }
+
+    /**
+     * 状态栏的远端资源（CPU / 内存 / 磁盘），每 [STATS_INTERVAL_MS] 采一次，只给当前标签采、
+     * 只在 App 可见时采。走旁路 exec 通道，规则同 [probeLoop]：堡垒机拒绝并行通道 / 兼容模式
+     * 时直接停，不反复试探。采到一次也算一次链路脉搏（不发 keepalive 的服务器上的唯一证据）。
+     */
+    private suspend fun statsLoop(live: LiveSession) {
+        while (true) {
+            if (live.disposed || live.state != LinkState.CONNECTED) return
+            if (SidecarPrefs.isDenied(this, live.savedSessionId)) return
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && !live.restoring) {
+                val sessionId = live.liveSessionId
+                try {
+                    val raw = SshClient.hostStats(sessionId)
+                    if (!live.disposed && sessionId == live.liveSessionId) {
+                        live.terminal?.let {
+                            it.stats = HostStats.parse(raw)
+                            it.notePulse(fromStats = true)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val text = e.message.orEmpty() + ((e as? SessionException.Channel)?.v1.orEmpty())
+                    if (text.contains("并行通道") || text.contains("兼容模式")) return
+                    Log.d(TAG, "资源采集失败（忽略） tab=${live.tabId}: ${e.message}")
+                }
+            }
+            delay(STATS_INTERVAL_MS)
         }
     }
 

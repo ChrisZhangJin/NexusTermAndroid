@@ -34,6 +34,10 @@
 <link rel="stylesheet" href="xterm/xterm.css" />
 <style>
   html, body { height: 100%; margin: 0; padding: 0; background: #0c0c0c; overflow: hidden; }
+  /* body 的 overflow:hidden 不会像 html 的那样转交给视口，body 自己就成了一个（只是不让手指
+     滚的）滚动容器，浏览器为「露出」输入法正在组字的 textarea 照样会去滚它。clip 让它根本不是
+     滚动容器；不支持 clip 的老 WebView 退回 hidden，由下面的 scroll 监听兜底。 */
+  body { overflow: clip; }
   #terminal { height: 100%; width: 100%; }
   .xterm { padding: 4px; }
   /* Virtual window: where the visible strip sits inside the wider canvas. */
@@ -436,9 +440,29 @@
   // soft keyboard coming up) can scroll the document to "reveal" it, which
   // would stack on top of the pan transform. The transform is the only scroll
   // this page should ever have.
-  window.addEventListener("scroll", function () {
-    if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
-  });
+  //
+  // The document is not the only thing that can be scrolled that way. body has
+  // overflow:hidden of its own (html's goes to the viewport, body's does not),
+  // which makes body a scroll container too, and so is .xterm-viewport
+  // sideways. While a soft keyboard is composing -- Chinese input, but also
+  // most Latin keyboards, which compose every word -- xterm moves its textarea
+  // to the cursor and widens it to the composition; near the right edge that
+  // sticks out of the screen, and Chromium scrolls body sideways to show it.
+  // Nothing ever scrolled it back: the whole terminal stayed shifted left
+  // until the page was reloaded. Scroll events don't bubble but do pass
+  // through window's capture phase, so one listener sees every element.
+  window.addEventListener("scroll", function (e) {
+    var t = e.target;
+    if (t === document || t === window || t === document.documentElement) {
+      if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
+      return;
+    }
+    if (!t || t.scrollLeft === undefined) return;
+    if (t.scrollLeft) t.scrollLeft = 0;
+    // Vertical scroll inside xterm may be its own business; body and the
+    // host box have none.
+    if (t.scrollTop && (t === document.body || t === host)) t.scrollTop = 0;
+  }, { capture: true, passive: true });
 
   // ---- Touch selection ----
   // Kotlin recognises the gestures -- a one-finger long press starts it on
@@ -720,6 +744,74 @@
     else window.NexusAndroid.onInputLine(false, "", 0, 0);
   }
 
+  // ---- Screen snapshot, for the AI CLI status and the newline key ----
+  // Kotlin (ui/AiCli.kt) decides from this whether an AI coding CLI (Claude
+  // Code, Codex, Gemini CLI) is in the foreground and whether it is working,
+  // waiting for input or waiting for a yes/no, and what the newline key
+  // should send. This side only gathers the facts: is the cursor hidden (Ink
+  // programs hide it, shells don't), which screen, the logical line before
+  // the cursor, and the last few non-empty rows of the live screen. Sent when
+  // things settle, but at least every SCREEN_MAX_WAIT while output keeps
+  // streaming -- a spinner never settles -- and only when it changed.
+  var SCREEN_SETTLE = 400;
+  var SCREEN_MAX_WAIT = 1500;
+  var SCREEN_ROWS = 14;
+  var screenTimer = null;
+  var screenFirst = 0;
+  var lastScreenKey = "";
+
+  function scheduleScreenReport() {
+    var now = Date.now();
+    if (screenTimer) clearTimeout(screenTimer);
+    else screenFirst = now;
+    screenTimer = setTimeout(reportScreen, Math.max(0, Math.min(SCREEN_SETTLE, screenFirst + SCREEN_MAX_WAIT - now)));
+  }
+
+  function cursorHidden() {
+    try {
+      return term._core.coreService.isCursorHidden === true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /** The cursor's logical line (following soft wraps upwards) up to the cursor. */
+  function textBeforeCursor(buf) {
+    var cy = buf.baseY + buf.cursorY;
+    var y = cy;
+    while (y > 0 && cy - y < 20 && buf.getLine(y) && buf.getLine(y).isWrapped) y--;
+    var out = "";
+    for (var r = y; r <= cy; r++) {
+      var line = buf.getLine(r);
+      if (!line) return "";
+      out += r === cy ? line.translateToString(false, 0, buf.cursorX) : line.translateToString(false);
+    }
+    return out;
+  }
+
+  function reportScreen() {
+    screenTimer = null;
+    if (!window.NexusAndroid || !window.NexusAndroid.onScreen) return;
+    var buf = term.buffer.active;
+    // The live screen, not wherever the user has scrolled to.
+    var lines = [];
+    for (var r = buf.baseY + term.rows - 1; r >= buf.baseY && lines.length < SCREEN_ROWS; r--) {
+      var l = buf.getLine(r);
+      if (!l) continue;
+      var t = l.translateToString(true);
+      if (t.trim()) lines.unshift(t);
+    }
+    var key = JSON.stringify({
+      hidden: cursorHidden(),
+      alt: buf.type === "alternate",
+      before: textBeforeCursor(buf),
+      lines: lines,
+    });
+    if (key === lastScreenKey) return;
+    lastScreenKey = key;
+    window.NexusAndroid.onScreen(key);
+  }
+
   function noteInputForHistory(data) {
     if (data === "\r") captureCommand();
     else if (data === "\x03" || data === "\x04" || data === "\x0c") {
@@ -732,6 +824,7 @@
   function sendInput(data) {
     noteInputForHistory(data);
     scheduleLineReport();
+    scheduleScreenReport();
     // Typing is what the virtual window follows the cursor for -- output
     // alone (a `top` repainting the whole screen) must not yank the view
     // around, so cursor moves only count for a moment after input.
@@ -966,6 +1059,7 @@
       term.write(bytes, function () {
         schedulePromptMark();
         scheduleLineReport();
+        scheduleScreenReport();
         marks.refresh();
       });
     },

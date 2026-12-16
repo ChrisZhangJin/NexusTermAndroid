@@ -121,6 +121,8 @@ data class TerminalTab(
      * 编辑的是这个，不是带后缀的显示文字。默认等于 [title]，不关心改名的调用点不用管。
      */
     val name: String = title,
+    /** 链路状态，键栏底部状态行用。 */
+    val link: LiveTabStatus = LiveTabStatus.CONNECTED,
 )
 
 /** Drag distance that takes the switcher from fully closed to fully open. */
@@ -466,6 +468,7 @@ fun TerminalTabsPager(
         keyBar.onCompose = { showCompose = true }
     }
     val keyBarHeightPx = with(LocalDensity.current) { TerminalKeyBarHeight.toPx() }
+    val footerHeightPx = with(LocalDensity.current) { StatusFooterHeight.toPx() }
     val pinchStepPx = with(LocalDensity.current) { PinchStepPerFontSize.toPx() }
 
     /** Puts the moving end of the selection under [to], in this Box's px. */
@@ -744,7 +747,8 @@ fun TerminalTabsPager(
                 topExclusionFraction = 0.12f,
                 // The key bar handles its own touches (including the
                 // one-finger page swipe); nothing that starts on it is ours.
-                barTop = { height -> if (keyBar.onScreen) height - keyBarHeightPx else Float.MAX_VALUE },
+                // 键栏在就是键栏那一块，不在就是状态行那一块：起点落在上面的触摸归它们。
+                barTop = { height -> height - if (keyBar.onScreen) keyBarHeightPx else footerHeightPx },
                 topBlock = { if (showFind) findBarBottomPx else 0f },
                 overlayHit = { p -> completionBounds?.contains(p) == true },
                 isSelecting = { selecting != null },
@@ -1055,6 +1059,19 @@ fun TerminalTabsPager(
             state = keyBar,
             modifier = Modifier.align(Alignment.BottomCenter),
         )
+
+        // 状态行：和键栏共用底部，键栏收起（滑完）后才露出来；切换器打开时不画。
+        if (!keyBar.onScreen && !isOpen) {
+            StatusFooter(
+                handle = activeHandle,
+                link = tabs[activeIndex].link,
+                onTap = {
+                    keyBar.summoned = true
+                    keyBar.noteActivity()
+                },
+                modifier = Modifier.align(Alignment.BottomCenter),
+            )
+        }
 
         // 补全建议条：只在终端正常显示时（切换器收起、不在选择文字）出现。
         if (!isOpen && selecting == null) {
@@ -1511,15 +1528,69 @@ private fun TerminalMenu(
             insertWord = pickInsertTarget(sel, words.take(pointWords))
         }
     }
+    // 两层：第一层只放常用的、和落点有关的；其余收进「更多」。二级不另开弹窗，而是同一个
+    // 菜单换一页内容（DropdownMenu 不支持级联，手机上级联也难点），顶上一条「‹ 返回」。
+    var more by remember(anchor) { mutableStateOf(false) }
     // A zero-size box at the touch point, so the menu opens where the
     // fingers were rather than at the corner of the screen.
     Box(Modifier.offset { IntOffset(anchor.x.roundToInt(), anchor.y.roundToInt()) }) {
         DropdownMenu(expanded = true, onDismissRequest = onDismiss) {
+            if (more) {
+                DropdownMenuItem(
+                    text = { Text("‹ 返回", color = MaterialTheme.colorScheme.primary) },
+                    onClick = { more = false },
+                )
+                HorizontalDivider()
+                // 阅读模式：整个滚动历史放进查看器，按手机宽度自动换行、可缩放、可「复制全部」。
+                DropdownMenuItem(
+                    text = { Text("阅读模式") },
+                    onClick = { onDismiss(); onReadMode() },
+                )
+                DropdownMenuItem(
+                    text = { Text("标记…") },
+                    trailingIcon = { if (handle.markCount > 0) Text("${handle.markCount} 条生效") },
+                    onClick = { onDismiss(); onMark() },
+                )
+                DropdownMenuItem(
+                    text = { Text("清屏") },
+                    onClick = { onDismiss(); handle.clearScreen() },
+                )
+                DropdownMenuItem(
+                    text = { Text("滑至底部") },
+                    onClick = { onDismiss(); handle.scrollToBottom() },
+                )
+                HorizontalDivider()
+                // 字号本来就是默认值时这一项没有意义，干脆不占一行。
+                if (handle.fontSize != DEFAULT_FONT_SIZE) {
+                    DropdownMenuItem(
+                        text = { Text("字体还原") },
+                        trailingIcon = { Text("${handle.fontSize} → $DEFAULT_FONT_SIZE") },
+                        onClick = { onDismiss(); handle.setFontSize(DEFAULT_FONT_SIZE, commit = true) },
+                    )
+                }
+                DropdownMenuItem(
+                    text = { Text("虚拟大窗口（$VIRTUAL_WINDOW_COLS 列）") },
+                    trailingIcon = { if (handle.virtualWindow) Text("✓") },
+                    onClick = { onDismiss(); handle.setVirtualWindow(!handle.virtualWindow) },
+                )
+                DropdownMenuItem(
+                    text = { Text("SFTP 文件管理") },
+                    onClick = { onDismiss(); onOpenSftp() },
+                )
+                // 手势和快捷键恰恰是在终端里用的，所以终端菜单里要能直接查到。
+                DropdownMenuItem(
+                    text = { Text("操作说明") },
+                    onClick = { onDismiss(); onShowHelp() },
+                )
+                return@DropdownMenu
+            }
+
             DropdownMenuItem(
                 text = { Text("粘贴") },
                 onClick = { onDismiss(); onPaste() },
             )
-            // 紧跟「粘贴」：都是「往命令行上放东西」。没取到词时是灰的「插入」，理由同「浏览」。
+            // 紧跟「粘贴」：都是「往命令行上放东西」。没取到词时是灰的「插入」——读取是异步的，
+            // 结果回来时菜单高度不跳。
             DropdownMenuItem(
                 text = {
                     Text(
@@ -1533,60 +1604,6 @@ private fun TerminalMenu(
                 onClick = { val w = insertWord; onDismiss(); if (w != null) handle.insertText(w) },
             )
             DropdownMenuItem(
-                text = { Text("编辑框输入…") },
-                onClick = { onDismiss(); onCompose() },
-            )
-            DropdownMenuItem(
-                text = { Text("清屏") },
-                onClick = { onDismiss(); handle.clearScreen() },
-            )
-            DropdownMenuItem(
-                text = { Text("滑至底部") },
-                onClick = { onDismiss(); handle.scrollToBottom() },
-            )
-            HorizontalDivider()
-            DropdownMenuItem(
-                text = { Text("字体还原") },
-                trailingIcon = {
-                    if (handle.fontSize != DEFAULT_FONT_SIZE) Text("${handle.fontSize} → $DEFAULT_FONT_SIZE")
-                },
-                enabled = handle.fontSize != DEFAULT_FONT_SIZE,
-                onClick = { onDismiss(); handle.setFontSize(DEFAULT_FONT_SIZE, commit = true) },
-            )
-            DropdownMenuItem(
-                text = { Text("虚拟大窗口（$VIRTUAL_WINDOW_COLS 列）") },
-                trailingIcon = { if (handle.virtualWindow) Text("✓") },
-                onClick = { onDismiss(); handle.setVirtualWindow(!handle.virtualWindow) },
-            )
-            HorizontalDivider()
-            // 「操作说明」单独成一组，夹在视图类（字体 / 大窗口）和连接类（SFTP / 断开）之间：
-            // 手势和快捷键恰恰是在终端里用的，所以终端菜单里要能直接查到。不放在最末，
-            // 是因为「断开」是破坏性操作、必须留在最底下；帮助紧贴着它的话，手指落点一偏就
-            // 把会话断了。放在这里，下面隔着一条分割线和 SFTP 才轮到「断开」，误点最多是弹个说明。
-            // 阅读模式：整个滚动历史放进查看器，按手机宽度自动换行、可缩放、可「复制全部」。
-            DropdownMenuItem(
-                text = { Text("阅读模式") },
-                onClick = { onDismiss(); onReadMode() },
-            )
-            DropdownMenuItem(
-                text = { Text("查找…") },
-                onClick = { onDismiss(); onFind() },
-            )
-            DropdownMenuItem(
-                text = { Text("标记…") },
-                trailingIcon = { if (handle.markCount > 0) Text("${handle.markCount} 条生效") },
-                onClick = { onDismiss(); onMark() },
-            )
-            DropdownMenuItem(
-                text = { Text("命令历史") },
-                onClick = { onDismiss(); onShowHistory() },
-            )
-            DropdownMenuItem(
-                text = { Text("操作说明") },
-                onClick = { onDismiss(); onShowHelp() },
-            )
-            HorizontalDivider()
-            DropdownMenuItem(
                 text = {
                     Text(
                         viewPath?.let { "浏览「${viewFileName(it)}」" } ?: "浏览",
@@ -1599,9 +1616,25 @@ private fun TerminalMenu(
                 onClick = { val p = viewPath; onDismiss(); if (p != null) onView(p) },
             )
             DropdownMenuItem(
-                text = { Text("SFTP 文件管理") },
-                onClick = { onDismiss(); onOpenSftp() },
+                text = { Text("编辑框输入…") },
+                onClick = { onDismiss(); onCompose() },
             )
+            DropdownMenuItem(
+                text = { Text("查找…") },
+                onClick = { onDismiss(); onFind() },
+            )
+            DropdownMenuItem(
+                text = { Text("命令历史") },
+                onClick = { onDismiss(); onShowHistory() },
+            )
+            HorizontalDivider()
+            DropdownMenuItem(
+                text = { Text("更多") },
+                trailingIcon = { Text("›") },
+                onClick = { more = true },
+            )
+            // 「断开」是破坏性操作，留在最底下、和上面隔一条线。
+            HorizontalDivider()
             DropdownMenuItem(
                 text = { Text("断开") },
                 onClick = { onDismiss(); onDisconnect() },

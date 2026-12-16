@@ -268,6 +268,14 @@ pub fn probe(session_id: String) -> Result<std::collections::HashMap<String, Str
     runtime().block_on(manager().probe(&session_id))
 }
 
+/// 远端资源快照（`CPU_PCT` / `CPUS` / `LOAD` / `MEM_TOTAL` / `MEM_AVAIL` / `DISK_TOTAL` /
+/// `DISK_USED` / `DISK_MOUNT`，字节为单位；非 Linux 时各项缺省），终端状态栏用。
+/// 只读 /proc 和 `df`；错误形状同 [`probe`]。
+#[uniffi::export]
+pub fn host_stats(session_id: String) -> Result<std::collections::HashMap<String, String>, SshError> {
+    runtime().block_on(manager().stats(&session_id))
+}
+
 /// 经旁路 exec 通道 `cat -- <path>` 读远端文件的全部字节（「浏览」用，不依赖 SFTP 子系统）。
 ///
 /// `path` 为绝对路径或 `~/` 开头（`~` 在远端展开，路径整体单引号转义，防注入）。
