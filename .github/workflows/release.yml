@@ -82,3 +82,5 @@ jobs:
         with:
           files: dist/*.apk
           generate_release_notes: true
+          # 0.5.0-rc 这类带「-」的 tag 发成预发布，不顶掉「Latest」。
+          prerelease: ${{ contains(github.ref_name, '-') }}

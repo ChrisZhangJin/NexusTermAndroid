@@ -12,8 +12,8 @@ android {
         applicationId = "com.nexusterm.android"
         minSdk = 26 // WebView byte[]/evaluateJavascript needs API 19+; 26 picked for Compose + modern TLS defaults
         targetSdk = 34
-        versionCode = 6
-        versionName = "0.4.1"
+        versionCode = 7
+        versionName = "0.5.0-rc"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
