@@ -4,8 +4,10 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -35,6 +37,7 @@ import androidx.compose.ui.unit.IntOffset
 import kotlin.math.roundToInt
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -58,6 +61,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -67,7 +71,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import android.provider.Settings
 import com.nexusterm.android.ssh.SessionStore
 import kotlinx.coroutines.launch
 import uniffi.nexus_core.SessionRecord
@@ -348,6 +356,16 @@ private fun SessionRow(
     var resumePickerOpen by remember { mutableStateOf(false) }
 
     val colors = MaterialTheme.colorScheme
+    val motion = rememberMotionEnabled()
+    // 「连接」按钮的按下反馈：手指按下立即缩到 0.96，抬起回弹。连接中按钮是 disabled，
+    // disabled 的按钮不会产生按压状态，所以这里不需要额外判断。
+    val connectPress = remember { MutableInteractionSource() }
+    val connectPressed by connectPress.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (connectPressed) 0.96f else 1f,
+        animationSpec = if (motion) tween(durationMillis = 80) else snap(),
+        label = "connectPress",
+    )
     val actionCount = if (isConnected) 4 else 3
     val panelPx = with(LocalDensity.current) { (ACTION_WIDTH * actionCount).toPx() }
     val offset = remember { Animatable(0f) }
@@ -404,10 +422,10 @@ private fun SessionRow(
         ) {
             AnimatedVisibility(
                 visible = connecting,
-                enter = fadeIn(tween(200)),
-                exit = fadeOut(tween(300)),
+                enter = fadeIn(tween(if (motion) 200 else 0)),
+                exit = fadeOut(tween(if (motion) 300 else 0)),
                 modifier = Modifier.matchParentSize(),
-            ) { ConnectingStripes() }
+            ) { ConnectingStripes(animate = motion) }
 
             Row(
                 modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
@@ -481,6 +499,9 @@ private fun SessionRow(
                                 else -> onConnect()
                             }
                         },
+                        // 宽度底限：「连接中」比「连接」多一个转圈和间距，不设底限会让按钮和行在按下时跳宽。
+                        modifier = Modifier.scale(pressScale).defaultMinSize(minWidth = 112.dp),
+                        interactionSource = connectPress,
                         enabled = !connecting,
                         colors = ButtonDefaults.buttonColors(
                             // 默认的禁用色是灰的，叠在绿色条纹上像坏了；
@@ -491,12 +512,15 @@ private fun SessionRow(
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                     ) {
                         if (connecting) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
-                                strokeWidth = 2.dp,
-                                color = colors.onPrimary,
-                            )
-                            Spacer(Modifier.width(6.dp))
+                            // 关闭动画时不转圈（无限动画），只保留文字；文字本身已说明在忙。
+                            if (motion) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = colors.onPrimary,
+                                )
+                                Spacer(Modifier.width(6.dp))
+                            }
                             Text("连接中")
                         } else {
                             Text(if (isConnected) "回到会话" else "连接")
@@ -576,24 +600,44 @@ private fun ActionCell(label: String, container: Color, content: Color, onClick:
 }
 
 /**
- * 「连接中」的背景：和主题同色系的斜条纹，持续向右流动（参考设计稿里的绿色斜线）。
- * 只在连接中才会被组合出来，所以无限动画不会在静止的列表里空转。
+ * 系统动画时长为 0（省略动画 / 减少动态效果）时为 false：所有过渡直接到位，不做无限动画。
+ * 读的是全局 ANIMATOR_DURATION_SCALE；只在进入界面时读一次。
  */
 @Composable
-private fun ConnectingStripes() {
-    val transition = rememberInfiniteTransition(label = "connecting")
-    val phase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing)),
-        label = "stripePhase",
-    )
+private fun rememberMotionEnabled(): Boolean {
+    val context = LocalContext.current
+    return remember(context) {
+        runCatching {
+            Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f
+        }.getOrDefault(true)
+    }
+}
+
+/**
+ * 「连接中」的背景：和主题同色系的斜条纹，持续向右流动（参考设计稿里的绿色斜线）。
+ * 只在连接中才会被组合出来，所以无限动画不会在静止的列表里空转。
+ * [animate] 为 false 时画成静止的条纹，不做无限动画。
+ */
+@Composable
+private fun ConnectingStripes(animate: Boolean) {
+    val phaseState: State<Float>? = if (animate) {
+        val transition = rememberInfiniteTransition(label = "connecting")
+        transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing)),
+            label = "stripePhase",
+        )
+    } else {
+        null
+    }
     val color = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
     Canvas(modifier = Modifier.fillMaxSize()) {
         val period = 30.dp.toPx()
         val stripe = 14.dp.toPx()
         val slant = size.height * 0.6f
         // phase 在 draw 阶段才读：动画只触发重绘，不触发重组。
+        val phase = phaseState?.value ?: 0f
         var x = -slant - period + phase * period
         while (x < size.width + period) {
             drawLine(color, Offset(x, size.height), Offset(x + slant, 0f), strokeWidth = stripe)

@@ -412,4 +412,74 @@ class RemoteContextTest {
         assertEquals(0, cellWidth("\t"))
         assertEquals(2, cellWidth("a\u001bb"))
     }
+
+    // ───────────────────────── kubectl / autoTitleOf ─────────────────────────
+
+    @Test
+    fun kubectlExecParsesPodNamespaceContainer() {
+        val argv = listOf("kubectl", "exec", "-it", "-n", "prod", "-c", "app", "web-7d9f", "--", "bash")
+        val ctx = parseProbe(
+            mapOf("FG_COMM" to "kubectl", "FG_ARGS" to fgArgs(*argv.toTypedArray()), "SHELL_CWD" to "/w"),
+            now,
+        )
+        assertEquals(K8sContext("web-7d9f", "prod", "app"), ctx?.k8s)
+        assertNull(ctx?.docker)
+    }
+
+    @Test
+    fun kubectlPodPrefixAndEqualsOptionAreHandled() {
+        val argv = listOf("oc", "--namespace=dev", "attach", "pod/api-1")
+        val ctx = parseProbe(
+            mapOf("FG_COMM" to "oc", "FG_ARGS" to fgArgs(*argv.toTypedArray()), "SHELL_CWD" to "/w"),
+            now,
+        )
+        assertEquals(K8sContext("api-1", "dev", null), ctx?.k8s)
+    }
+
+    @Test
+    fun kubectlNonExecSubcommandIsNotPod() {
+        val argv = listOf("kubectl", "logs", "-f", "web-1")
+        val ctx = parseProbe(
+            mapOf("FG_COMM" to "kubectl", "FG_ARGS" to fgArgs(*argv.toTypedArray()), "SHELL_CWD" to "/w"),
+            now,
+        )
+        assertNull(ctx?.k8s)
+        assertNull(autoTitleOf(ctx))
+    }
+
+    @Test
+    fun k3sKubectlWrapperIsParsed() {
+        val argv = listOf("k3s", "kubectl", "exec", "web-2", "--", "sh")
+        val ctx = parseProbe(
+            mapOf("FG_COMM" to "k3s", "FG_ARGS" to fgArgs(*argv.toTypedArray()), "SHELL_CWD" to "/w"),
+            now,
+        )
+        assertEquals("web-2", ctx?.k8s?.pod)
+    }
+
+    @Test
+    fun autoTitleFollowsPodContainerTmuxOrder() {
+        val pod = K8sContext("web", null, null)
+        val docker = DockerContext("box", listOf("docker", "exec", "box", "sh"))
+        assertEquals("web", autoTitleOf(TermContext("/w", "work", docker, now, pod)))
+        assertEquals("box", autoTitleOf(TermContext("/w", null, docker, now, null)))
+        assertEquals("work", autoTitleOf(TermContext("/w", "work", null, now, null)))
+    }
+
+    @Test
+    fun tabNameManualOverridesObservedThenConfigName() {
+        assertEquals("manual", tabNameOf("manual", "web", "host"))
+        assertEquals("web", tabNameOf(null, "web", "host"))
+        assertEquals("host", tabNameOf(null, null, "host"))
+        // 空的手动名 / 空的观察名都视为没有
+        assertEquals("web", tabNameOf("", "web", "host"))
+        assertEquals("host", tabNameOf(null, "", "host"))
+    }
+
+    @Test
+    fun autoTitleIsNullForOrdinaryShellOrMissingContext() {
+        assertNull(autoTitleOf(null))
+        assertNull(autoTitleOf(TermContext("/home/u", null, null, now)))
+        assertNull(autoTitleOf(TermContext("/home/u", "", null, now, K8sContext("", null, null))))
+    }
 }

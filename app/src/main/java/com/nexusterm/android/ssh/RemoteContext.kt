@@ -15,19 +15,25 @@ package com.nexusterm.android.ssh
 /** 正在前台运行的 `docker exec` 命令：[argv] 是原样命令行，[container] 是解析出的容器名。 */
 data class DockerContext(val container: String, val argv: List<String>)
 
+/** 前台正在 `kubectl exec` 进的 Pod：对应桌面版 `ctx.k8s`。只用于标签自动名，**从不重放**。 */
+data class K8sContext(val pod: String, val namespace: String?, val container: String?)
+
 /**
  * 一次探测得到的终端上下文。
  *
  *  - [cwd]：交互 shell（或 tmux 当前 pane）的工作目录；
  *  - [tmux]：所在 tmux 会话名；
  *  - [docker]：前台的 docker exec（只用于提示，**从不重放**，见 [restoreCommand]）；
- *  - [at]：探测时间（毫秒时间戳，由调用方给）。
+ *  - [at]：探测时间（毫秒时间戳，由调用方给）；
+ *  - [k8s]：前台的 kubectl exec（只用于标签自动名，见 [autoTitleOf]）。放在最后并给默认值，
+ *    旧的四参数构造保持可用。
  */
 data class TermContext(
     val cwd: String?,
     val tmux: String?,
     val docker: DockerContext?,
     val at: Long,
+    val k8s: K8sContext? = null,
 )
 
 /** 后端用单元分隔符替换 argv 中的 \0（argv 里的参数可能含空格，不能用空白切）。 */
@@ -40,6 +46,15 @@ private val DOCKER_OPTS_WITH_VALUE = setOf(
 
 /** 前台进程名是这些之一才去解析 argv。 */
 private val DOCKER_BINS = setOf("docker", "docker-compose", "podman")
+
+/** 前台进程名是这些之一才去解析 kubectl argv（与桌面版 parseProbe 的正则一致）。 */
+private val KUBECTL_BINS = setOf("kubectl", "oc", "k3s", "microk8s")
+
+/** kubectl 的带参选项，与桌面版 KUBECTL_OPTS_WITH_VALUE 一致。 */
+private val KUBECTL_OPTS_WITH_VALUE = setOf(
+    "-n", "--namespace", "-c", "--container", "--context", "--kubeconfig", "-s", "--server", "--cluster",
+    "--user", "--token", "--as", "--request-timeout", "-f", "--filename", "--pod-running-timeout",
+)
 
 /**
  * 从前台命令行里找出 `docker exec ... <容器>`。不是 exec（run / attach 等）一律返回 null：
@@ -65,6 +80,50 @@ private fun parseDocker(argv: List<String>): DockerContext? {
     val container = argv.getOrNull(i)
     if (container.isNullOrEmpty()) return null
     return DockerContext(container, argv)
+}
+
+/**
+ * 从前台命令行里找出 `kubectl exec <pod>`（也认 oc、k3s kubectl、`pod/web-7d9f`）。非 exec / attach 返回 null。
+ */
+private fun parseKubectl(argv: List<String>): K8sContext? {
+    val bin = (argv.getOrNull(0) ?: "").substringAfterLast('/')
+    var i = 1
+    if (bin == "k3s" || bin == "microk8s") {
+        if (argv.getOrNull(1) != "kubectl") return null
+        i = 2
+    } else if (bin != "kubectl" && bin != "oc") {
+        return null
+    }
+    var namespace: String? = null
+    var container: String? = null
+    var pod: String? = null
+    var seenExec = false
+    while (i < argv.size) {
+        val a = argv[i]
+        if (a == "--") break
+        if (a.startsWith("-")) {
+            val eq = a.indexOf('=')
+            val key = if (eq > 0) a.substring(0, eq) else a
+            val value: String? = when {
+                eq > 0 -> a.substring(eq + 1)
+                key in KUBECTL_OPTS_WITH_VALUE -> argv.getOrNull(++i)
+                else -> null
+            }
+            if (key == "-n" || key == "--namespace") namespace = value
+            if (key == "-c" || key == "--container") container = value
+            i++
+            continue
+        }
+        if (!seenExec) {
+            if (a != "exec" && a != "attach") return null // 只认进容器的子命令
+            seenExec = true
+        } else if (pod == null) {
+            pod = a.replace(Regex("^pods?/"), "")
+        }
+        i++
+    }
+    if (!seenExec || pod.isNullOrEmpty()) return null
+    return K8sContext(pod, namespace, container)
 }
 
 /**
@@ -95,9 +154,26 @@ fun parseProbe(raw: Map<String, String>, now: Long): TermContext? {
     }
 
     val docker = if (fgComm in DOCKER_BINS && fgArgs.isNotEmpty()) parseDocker(fgArgs) else null
+    val k8s = if (fgComm in KUBECTL_BINS && fgArgs.isNotEmpty()) parseKubectl(fgArgs) else null
     val cwd = clean("SHELL_CWD") ?: clean("FG_CWD")
-    if (cwd == null && docker == null) return null
-    return TermContext(cwd = cwd, tmux = null, docker = docker, at = now)
+    if (cwd == null && docker == null && k8s == null) return null
+    return TermContext(cwd = cwd, tmux = null, docker = docker, at = now, k8s = k8s)
+}
+
+/**
+ * 标签自动名（桌面版 `autoTitleOf`）：Pod > Docker 容器 > tmux 会话；都没有返回 null，
+ * 由调用方回退到配置名。只看 [ctx] 里已观察到的字段，不猜、不回放。
+ */
+fun tabNameOf(custom: String?, observed: String?, configName: String): String =
+    custom?.takeIf { it.isNotEmpty() }
+        ?: observed?.takeIf { it.isNotEmpty() }
+        ?: configName
+
+fun autoTitleOf(ctx: TermContext?): String? {
+    if (ctx == null) return null
+    return ctx.k8s?.pod?.takeIf { it.isNotEmpty() }
+        ?: ctx.docker?.container?.takeIf { it.isNotEmpty() }
+        ?: ctx.tmux?.takeIf { it.isNotEmpty() }
 }
 
 /** POSIX 单引号转义：整体包进单引号，内部的 ' 写成 '\''（结束引号、转义的引号、重开引号）。 */

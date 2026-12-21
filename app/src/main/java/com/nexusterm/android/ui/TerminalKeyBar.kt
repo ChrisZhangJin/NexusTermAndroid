@@ -22,7 +22,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -64,7 +64,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
@@ -162,7 +164,7 @@ private val SwipeCommit = 40.dp
 internal enum class StickyModifier { CTRL, ALT }
 
 /** Caps that open something of the app's own instead of sending bytes. */
-internal enum class BarAction { HISTORY, COMPOSE, NEWLINE }
+internal enum class BarAction { HISTORY, COMPOSE, NEWLINE, DUPLICATE }
 
 /**
  * One cap. Exactly one of [payload]/[sticky]/[action] is set: the sticky
@@ -184,8 +186,8 @@ private val ROW_ONE = listOf(
     KeyDef("/", "/"),
     KeyDef("—", "-"),
     KeyDef("HOME", "\u001b[H"),
-    KeyDef("↑", "\u001b[A"),
     KeyDef("END", "\u001b[F"),
+    KeyDef("↑", "\u001b[A"),
     KeyDef("ENTER", "\r"),
     // 换行：Claude Code / Codex 这类 TUI 里是 `ESC \r`（插入换行而不提交），shell / vim 里
     // 退回回车，见 AiCli.kt 的 wantsMetaEnter。手机上没有 Shift+Enter，只能给一个键。
@@ -211,7 +213,9 @@ private val ESC = Char(0x1B).toString()
 // PGUP / PGDN sit at the end of these rows (eight caps instead of seven): the first page
 // needed their slots for ENTER / TAB, and this is the page the user asked for them on.
 private val SYMBOLS_ONE = listOf("|", "~", "`", "\\", "$", "&", "*").map { KeyDef(it, it) } +
-    KeyDef("PGUP", "\u001b[5~")
+    KeyDef("PGUP", "\u001b[5~") +
+    // 复制会话：等同 Ctrl+Shift+T，走同一条新标签路径，不向远端发任何字节。
+    KeyDef("复制", action = BarAction.DUPLICATE)
 private val SYMBOLS_TWO = listOf("{", "}", "[", "]", "<", ">", ";").map { KeyDef(it, it) } +
     KeyDef("PGDN", "\u001b[6~")
 
@@ -312,6 +316,38 @@ class TerminalKeyBarState internal constructor(handle: TerminalHandle) {
      */
     internal var imeVisible by mutableStateOf(false)
 
+    /**
+     * 接着物理键盘（见 HardKeyboardMonitor）。为 true 时触屏按键栏不出现、也不占位，
+     * 软键盘 / 输入法浮条（[imeVisible]）和闲置计时都不再把它叫回来——只有用户明确要
+     * （[hardKeyboardRequested]：快捷键 / 手势 / 点状态行）才显示。由组合写入。
+     */
+    internal var hardKeyboard by mutableStateOf(false)
+
+    /** 有物理键盘时用户明确要求显示按键栏；键盘插拔时清零。 */
+    internal var hardKeyboardRequested by mutableStateOf(false)
+
+    /** 用户「显示 / 隐藏按键栏」：有物理键盘时翻 [hardKeyboardRequested]，否则翻 [summoned]。 */
+    internal fun toggleByUser() {
+        if (hardKeyboard) hardKeyboardRequested = !hardKeyboardRequested else summoned = !summoned
+        noteActivity()
+    }
+
+    /** 用户点状态行要按键栏回来。 */
+    internal fun summonByUser() {
+        if (hardKeyboard) hardKeyboardRequested = true else summoned = true
+        noteActivity()
+    }
+
+    /**
+     * 物理键盘接上时页面已经把粘滞的 CTRL / ALT 撤掉（见 index.html 的 setHardKeyboard），
+     * 这里同步镜像并作废在途的轮询结果，免得键帽还亮着。
+     */
+    internal fun forgetArmedModifiers() {
+        writeSeq++
+        ctrlArmed = false
+        altArmed = false
+    }
+
     /** Index into [PAGES]. */
     internal var page by mutableIntStateOf(0)
 
@@ -358,6 +394,9 @@ class TerminalKeyBarState internal constructor(handle: TerminalHandle) {
     /** Opens the compose sheet; wired by the pager, same as [onHistory]. */
     internal var onCompose: () -> Unit = {}
 
+    /** Duplicates the current session into a new tab (same as Ctrl+Shift+T); wired by the pager. Sends nothing to the remote. */
+    internal var onDuplicate: () -> Unit = {}
+
     internal fun onKey(key: KeyDef) {
         noteActivity()
         if (key.action == BarAction.HISTORY) {
@@ -366,6 +405,10 @@ class TerminalKeyBarState internal constructor(handle: TerminalHandle) {
         }
         if (key.action == BarAction.COMPOSE) {
             onCompose()
+            return
+        }
+        if (key.action == BarAction.DUPLICATE) {
+            onDuplicate()
             return
         }
         if (key.action == BarAction.NEWLINE) {
@@ -471,10 +514,29 @@ class TerminalKeyBarState internal constructor(handle: TerminalHandle) {
  *   opening the card switcher doesn't resize every live shell twice.
  */
 @Composable
-fun rememberTerminalKeyBarState(handle: TerminalHandle, enabled: Boolean): TerminalKeyBarState {
+fun rememberTerminalKeyBarState(
+    handle: TerminalHandle,
+    enabled: Boolean,
+    hardKeyboard: Boolean = false,
+): TerminalKeyBarState {
     // Deliberately un-keyed — see TerminalKeyBarState.handle.
     val state = remember { TerminalKeyBarState(handle) }
     SideEffect { state.handle = handle }
+    SideEffect { state.hardKeyboard = hardKeyboard }
+    // 插上：清掉用户请求、撤掉粘滞修饰键（不然下一个物理按键会被套上 Ctrl）。
+    // 拔掉：按键栏重新叫回来、闲置计时从现在重新算，恢复普通触屏输入界面。
+    // 首次组合（没有键盘）时什么都不做。
+    var sawHardKeyboard by remember { mutableStateOf(false) }
+    LaunchedEffect(hardKeyboard) {
+        state.hardKeyboardRequested = false
+        if (hardKeyboard) {
+            sawHardKeyboard = true
+            state.forgetArmedModifiers()
+        } else if (sawHardKeyboard) {
+            state.summoned = true
+            state.noteActivity()
+        }
+    }
 
     LaunchedEffect(state) { state.pollForever() }
 
@@ -494,7 +556,13 @@ fun rememberTerminalKeyBarState(handle: TerminalHandle, enabled: Boolean): Termi
     // scrolls to the bottom on the first keystroke anyway, so a bar hidden on
     // `atBottom` would reappear one character later — one extra pair of
     // window-changes for nothing.
-    val showWanted = enabled && (imeVisible || (state.atBottom && state.summoned))
+    // 物理键盘接着时不看 imeVisible：那多半是输入法给硬键盘挂的浮动工具条 / 候选条，
+    // 不是「要打字、要这些键」的信号。
+    val showWanted = enabled && if (hardKeyboard) {
+        state.hardKeyboardRequested
+    } else {
+        imeVisible || (state.atBottom && state.summoned)
+    }
     LaunchedEffect(showWanted) {
         if (showWanted) {
             // Take the rows back *before* sliding in, so the bar slides into
@@ -514,7 +582,11 @@ fun rememberTerminalKeyBarState(handle: TerminalHandle, enabled: Boolean): Termi
     // getting out of the way — never on an intermediate animation frame.
     // (`enabled` is deliberately not part of this: the card switcher hides the
     // bar but keeps its space, see the parameter doc.)
-    val dismissed = !imeVisible && (!state.atBottom || !state.summoned)
+    val dismissed = if (hardKeyboard) {
+        !state.hardKeyboardRequested
+    } else {
+        !imeVisible && (!state.atBottom || !state.summoned)
+    }
     // `enabled` 只作为「冻结」条件：切换器开着时栏本来就收了，但它的占位不能在这时
     // 候交还，否则终端会在卡片底下 resize（卡片也跟着变形）。合上之后这个 effect
     // 重新跑，该交还的再交还。
@@ -758,11 +830,31 @@ private fun KeyCap(
     modifier: Modifier = Modifier,
 ) {
     val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    // 按下立刻亮，抬起后再多留 PRESS_FLASH_MS，见常量注释。
+    // 按下立刻亮，抬起后再多留 PRESS_FLASH_MS（见常量注释），被滑动翻页取消时立刻恢复。
+    // 直接收 interactions 而不是 collectIsPressedAsState：快速点按的 Press / Release
+    // 常落在同一帧里，只看「当前是否按着」的状态会整个错过这次按下，键就不亮。
     var lit by remember { mutableStateOf(false) }
-    LaunchedEffect(pressed) {
-        if (pressed) lit = true else { delay(PRESS_FLASH_MS); lit = false }
+    LaunchedEffect(interaction) {
+        var off: Job? = null
+        interaction.interactions.collect { i ->
+            when (i) {
+                is PressInteraction.Press -> {
+                    off?.cancel()
+                    lit = true
+                }
+                is PressInteraction.Release -> {
+                    off?.cancel()
+                    off = launch {
+                        delay(PRESS_FLASH_MS)
+                        lit = false
+                    }
+                }
+                is PressInteraction.Cancel -> {
+                    off?.cancel()
+                    lit = false
+                }
+            }
+        }
     }
     val tick = rememberKeyTick()
     Box(

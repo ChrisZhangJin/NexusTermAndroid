@@ -44,6 +44,8 @@ import com.nexusterm.android.ssh.SessionStore
 import com.nexusterm.android.ssh.SidecarPrefs
 import com.nexusterm.android.ssh.SshClient
 import com.nexusterm.android.ssh.TermContext
+import com.nexusterm.android.ssh.autoTitleOf
+import com.nexusterm.android.ssh.tabNameOf
 import com.nexusterm.android.ssh.cellWidth
 import com.nexusterm.android.ssh.parseProbe
 import com.nexusterm.android.ssh.restoreCommand
@@ -348,8 +350,15 @@ private class LiveSession(
      */
     var customName by mutableStateOf<String?>(null)
 
-    /** 用户看到的标签名，不含状态后缀：自定义名优先，否则是配置名/主机。 */
-    val shownName: String get() = customName ?: displayName
+    /**
+     * 由探测观察到的自动标签名（Pod > 容器 > tmux，见 [autoTitleOf]）。只在一次**有效**探测
+     * 成功后写入；探测失败 / 空结果不改它；掉线时清掉，重连后由新一轮探测重新写入。
+     * 它不影响 [ctx]（还原现场用的那份），也不写进保存的配置。
+     */
+    var observedTitle by mutableStateOf<String?>(null)
+
+    /** 用户看到的标签名，不含状态后缀：手动名优先，其次观察到的自动名，最后是配置名/主机。 */
+    val shownName: String get() = tabNameOf(customName, observedTitle, displayName)
 
     val tabTitle: String get() = shownName + statusSuffix
 }
@@ -690,6 +699,7 @@ class MainActivity : ComponentActivity() {
                         snapshotFlow { (live.state == LinkState.CONNECTED) to live.dropCount }
                             .distinctUntilChanged()
                             .collectLatest { (connected, _) ->
+                                // 掉线时不清 observedTitle：同一标签重连期间不能闪回配置名（那是虚假改名），重连后由新一轮有效探测覆盖。
                                 if (connected) probeLoop(live)
                             }
                     }
@@ -857,8 +867,12 @@ class MainActivity : ComponentActivity() {
                                     },
                                     // 空白 = 清掉自定义名，回到配置名/主机。
                                     onRenameTab = { id, name ->
-                                        liveSessions.firstOrNull { it.tabId == id }?.customName =
-                                            name.trim().takeIf { it.isNotEmpty() }
+                                        liveSessions.firstOrNull { it.tabId == id }?.let { s ->
+                                            val typed = name.trim().takeIf { it.isNotEmpty() }
+                                            // 对话框预填的是当前显示名；没有手动名时若原样确认（仍是自动名），不要把它钉成手动名。
+                                            val keepAuto = s.customName == null && typed != null && typed == s.observedTitle
+                                            if (!keepAuto) s.customName = typed
+                                        }
                                     },
                                     // 键盘「新建标签」：复制当前标签的连接，**另开**一条新的。
                                     // 和首页「新标签」同一个 connect(session)——它本来就总是拨
@@ -1082,7 +1096,12 @@ class MainActivity : ComponentActivity() {
                     if (!live.disposed && live.state == LinkState.CONNECTED && !live.restoring &&
                         sessionId == live.liveSessionId
                     ) {
-                        parseProbe(raw, System.currentTimeMillis())?.let { live.ctx = it }
+                        // 只有解析出有效结果才更新：null = 没拿到可信探测，保留上一次的观察（不因失败改名）。
+                        parseProbe(raw, System.currentTimeMillis())?.let {
+                            live.ctx = it
+                            // 非 null 且无 pod/容器/tmux = 已确认是普通 shell，自动名回到默认（null）。
+                            live.observedTitle = autoTitleOf(it)
+                        }
                         if (!historyLoaded) {
                             historyLoaded = true
                             loadRemoteHistory(live, sessionId)

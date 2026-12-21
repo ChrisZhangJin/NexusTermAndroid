@@ -214,6 +214,7 @@ class TerminalHandle internal constructor(
         // 页面脚本此刻才存在，默认值只能在这里推给 JS；晚于上面的 flush 没关系，
         // 之后 fit 会按 160 列上报给远端 pty。
         if (virtualWindow) setVirtualWindow(true)
+        if (hardKeyboardMode) applyHardKeyboardMode()
         if (focusWhenReady) {
             focusWhenReady = false
             focusNow()
@@ -317,6 +318,30 @@ class TerminalHandle internal constructor(
         virtualWindow = on
         val cols = if (on) VIRTUAL_WINDOW_COLS else 0
         webView.evaluateJavascript("window.NexusTerm && window.NexusTerm.setVirtualCols($cols);", null)
+    }
+
+    /** 最近一次告诉页面的「接着物理键盘」状态，见 [setHardKeyboardMode]。 */
+    @Volatile private var hardKeyboardMode = false
+
+    /**
+     * 接着物理键盘时让 xterm 的 textarea 带 `inputmode="none"`：聚焦（包括点终端）不再
+     * 请求弹出软键盘，物理按键照常进终端；同时撤掉粘滞 CTRL / ALT。断开时去掉该属性并
+     * 撤焦点，下次点终端按普通触屏流程弹软键盘。只管本页的 textarea，不动输入法 / 系统
+     * 设置，也管不了输入法自己画的浮动工具条。同值重复调用不做事；页面没就绪时等
+     * [markPageReady] 补做。
+     */
+    fun setHardKeyboardMode(on: Boolean) {
+        if (hardKeyboardMode == on) return
+        hardKeyboardMode = on
+        synchronized(pending) { if (!pageReady) return }
+        applyHardKeyboardMode()
+    }
+
+    private fun applyHardKeyboardMode() {
+        webView.evaluateJavascript(
+            "window.NexusTerm && window.NexusTerm.setHardKeyboard && window.NexusTerm.setHardKeyboard($hardKeyboardMode);",
+            null,
+        )
     }
 
     fun paste(text: String) {

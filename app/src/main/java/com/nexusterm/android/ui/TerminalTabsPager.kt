@@ -11,6 +11,9 @@ import android.view.MotionEvent
 import android.view.WindowManager
 import android.webkit.WebView
 import android.widget.Toast
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
@@ -71,6 +74,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -100,6 +105,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -161,21 +167,24 @@ private const val OPEN_SCALE = 0.62f
 /**
  * 相邻两张卡片在转盘上差多少度。
  *
- * 取 27° 是几个约束夹出来的（按 360×780dp 量的，别的屏幕比例会差一点）：卡片
- * 底边离转盘圆心约 480dp，两张相邻卡片的底边是离圆心最近、也就是靠得最紧的地方，
- * 弦长 2·480·sin(13.5°) ≈ 224dp 要不小于卡片宽度 0.62×360 ≈ 223dp，否则底角会
- * 互相压住——所以不能再小；再大则邻居的内侧底角被甩出屏幕外，什么都看不见。
- * 27° 时它刚好从屏幕左右两边各露出一个楔形的角，和草图里「摆在大轮子上的卡片」
- * 一致。
+ * 推导（按 360×780dp 量的，别的屏幕比例会差一点）：卡片底边中点离转盘圆心
+ * d ≈ 0.19·H + r − rise + CardLift ≈ 148 + r − 100 + 16，r = 1.8×360 = 648dp 时
+ * d ≈ 712dp。相邻两张卡片底边中点的弦长 2·d·sin(step/2) 要不小于卡片宽度
+ * 0.62×360 ≈ 223dp，否则底角互相压住，所以 step ≥ 2·asin(223/(2·712)) ≈ 18.0°，
+ * 取整到 19°（弦长 ≈ 235dp，留约 5% 余量）。再大则邻居的内侧底角被甩出屏幕外。
+ * 旧值 27° 对应 r = 1.15×360；新值 19° 配合 r = 1.8×360 后弦长更长、邻居
+ * 更靠外，但具体贴边情况需真机确认（见 TODO B7）。
  */
-private const val WHEEL_STEP_DEG = 27f
+private const val WHEEL_STEP_DEG = 19f
 
 /**
- * 转盘外圆半径 = 屏幕宽度的这么多倍。比整个屏幕宽一点，圆心就在屏幕下方很远
- * 的地方，露出来的只有一段上弧，像一座拱桥；再大弧会太平，转起来没有「轮子」
- * 的感觉，再小则卡片围着它的半径变小、同样角度下邻居靠得更紧。
+ * 转盘外圆半径 = 屏幕宽度的这么多倍。环带最高点固定在 `H − rise`，与半径无关，
+ * 所以半径越大，弧两端（屏幕左右边缘）下落得越少：360dp 宽时边缘落差
+ * r − √(r² − 180²)，1.15 倍（414dp）约 41dp，1.8 倍（648dp）约 25dp，弧明显变平。
+ * 再大则太像直线、没有「轮子」的感觉。三处用法（卡片旋转中心、环带绘制、点击
+ * 命中）必须共用这个常量。旧值 1.15。
  */
-private const val WHEEL_RADIUS_PER_WIDTH = 1.15f
+private const val WHEEL_RADIUS_PER_WIDTH = 1.8f
 
 /** 转盘最高点露出屏幕底边多少：环带和标签就住在这一截里。 */
 private val WheelRise = 100.dp
@@ -388,6 +397,17 @@ fun TerminalTabsPager(
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
 
+    // 终端页在屏幕上时隐藏顶部状态栏，给内容让出高度；导航条保留。
+    // 应用没开 edge-to-edge，系统会把状态栏高度还给内容，无需改 padding。
+    // 顶边下滑可临时呼出，离开终端（dispose）时恢复。
+    DisposableEffect(context) {
+        val window = context.findActivity()?.window
+        val ctl = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
+        ctl?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        ctl?.hide(WindowInsetsCompat.Type.statusBars())
+        onDispose { ctl?.show(WindowInsetsCompat.Type.statusBars()) }
+    }
+
     // Where the terminal menu is anchored, or null when it's closed.
     var menuAt by remember { mutableStateOf<Offset?>(null) }
     // 菜单是不是键盘打开的：键盘没有手指落点，「浏览」就不去取落点下的词（见 TerminalMenu）。
@@ -459,10 +479,18 @@ fun TerminalTabsPager(
     // Keys go to whichever session is actually on screen, and nowhere at
     // all while the cards are up — a tap there means "pick this terminal",
     // not "type into it".
+    // 物理键盘在不在（插拔实时更新），见下面 hardKeyFocusRequest 处的说明。
+    val hasHardKeyboard by rememberHasHardKeyboard()
     val keyBar = rememberTerminalKeyBarState(
         handle = tabs[activeIndex].handle,
         enabled = !isOpen,
+        // 接着物理键盘：触屏按键栏收起并交还占位（B1）。
+        hardKeyboard = hasHardKeyboard,
     )
+    // 每个标签的页面都要知道有没有物理键盘（不弹软键盘、撤粘滞修饰键），新开的标签也要。
+    LaunchedEffect(hasHardKeyboard, tabs) {
+        tabs.forEach { it.handle.setHardKeyboardMode(hasHardKeyboard) }
+    }
     SideEffect {
         keyBar.onHistory = { showHistory = true }
         keyBar.onCompose = { showCompose = true }
@@ -498,8 +526,7 @@ fun TerminalTabsPager(
 
     /** 按键栏的去留只有 summoned 这一个旗标，理由见 `onToggleKeyBar` 处的注释。 */
     fun toggleKeyBar() {
-        keyBar.summoned = !keyBar.summoned
-        keyBar.noteActivity()
+        keyBar.toggleByUser()
     }
 
     // ───────────── 物理键盘快捷键（见 ShortcutHost / Shortcuts.kt） ─────────────
@@ -531,8 +558,7 @@ fun TerminalTabsPager(
     // 等分页器落定 + 多等一帧的通道（hardKeyFocusRequest），而不是另起一套时序。
     // 绝不在没有键盘时发起：focusForHardwareKeys 会 requestFocus，会把软键盘弹出来。
     // 键值是 hasHardKeyboard，所以首次组合（初值就是 true）和 false→true 都会触发一次，
-    // true→false 时 effect 重启但什么都不做。
-    val hasHardKeyboard by rememberHasHardKeyboard()
+    // true→false 时 effect 重启但什么都不做。（hasHardKeyboard 声明在 keyBar 之前。）
     LaunchedEffect(hasHardKeyboard) {
         if (hasHardKeyboard) hardKeyFocusRequest++
     }
@@ -601,6 +627,16 @@ fun TerminalTabsPager(
      * 快捷键动作的实现。返回值的口径见 [ShortcutHost]：终端页在屏幕上时匹配到的键一律
      * 消费（返回 true），哪怕这次没有东西可做，这样 Ctrl+Shift+W 之类不会漏给远端。
      */
+    /** 复制当前会话开新标签：Ctrl+Shift+T 与触屏键栏「复制」键共用，别各写一份。 */
+    fun openNewTab() {
+        // 新连接是异步建起来的：建好之后 tabs 变长，再把按键交给它。
+        // 切换器开着就先收起来，不然新标签出现了，转盘还停在旧卡片上。
+        focusWhenTabsExceed = tabs.size
+        onNewTab(activeTabIdNow)
+        if (progress.value > 0f) scope.launch { settle(0f) }
+    }
+    SideEffect { keyBar.onDuplicate = { openNewTab() } }
+
     fun performShortcut(action: ShortcutAction): Boolean {
         // 对话框开着时按键到不了这里（对话框是独立窗口，自己收按键）；万一到了也别动手。
         if (renamingId != null || closeConfirmId != null || showHelp || showHistory || showMark || showCompose) return true
@@ -627,13 +663,7 @@ fun TerminalTabsPager(
                 // 和 onSwitcherOpen 一样：直接弹到完全打开。已经开着就什么都不做。
                 if (progress.value == 0f) scope.launch { settle(1f) }
             }
-            ShortcutAction.NEW_TAB -> {
-                // 新连接是异步建起来的：建好之后 tabs 变长，再把按键交给它。
-                // 切换器开着就先收起来，不然新标签出现了，转盘还停在旧卡片上。
-                focusWhenTabsExceed = tabs.size
-                onNewTab(activeTabIdNow)
-                if (progress.value > 0f) scope.launch { settle(0f) }
-            }
+            ShortcutAction.NEW_TAB -> openNewTab()
             // 不直接断开：一次按键比一个手势更容易误触，所以走确认对话框。
             ShortcutAction.CLOSE_TAB -> closeConfirmId = activeTabIdNow
             ShortcutAction.RENAME_TAB -> renamingId = activeTabIdNow
@@ -968,6 +998,14 @@ fun TerminalTabsPager(
                     // 不拦触摸（没有 pointerInput），也不参与测量。
                     if (p > 0f) {
                         val away = abs(pageOffset(page)).coerceIn(0f, 1f)
+                        // 邻居卡片罩一层很淡的暗幕，让当前卡片更突出；用的是已有的 away
+                        // 值，不新增动画，动画时长为 0 时同样即时。
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer { translationY = dismissY.value }
+                                .background(Color.Black.copy(alpha = 0.18f * away * p), RoundedCornerShape((CARD_CORNER_DP * p).dp)),
+                        )
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -1065,16 +1103,14 @@ fun TerminalTabsPager(
             StatusFooter(
                 handle = activeHandle,
                 link = tabs[activeIndex].link,
-                onTap = {
-                    keyBar.summoned = true
-                    keyBar.noteActivity()
-                },
+                onTap = { keyBar.summonByUser() },
                 modifier = Modifier.align(Alignment.BottomCenter),
             )
         }
 
-        // 补全建议条：只在终端正常显示时（切换器收起、不在选择文字）出现。
-        if (!isOpen && selecting == null) {
+        // 补全建议条：只在终端正常显示时（切换器收起、不在选择文字）出现。它只能点，
+        // 接着物理键盘时（B1）也收起，并清掉手势识别器用的旧边界。
+        if (!isOpen && selecting == null && !hasHardKeyboard) {
             CompletionStrip(activeHandle) { completionBounds = it }
         } else {
             LaunchedEffect(Unit) { completionBounds = null }
@@ -1275,14 +1311,25 @@ private fun SessionWheel(
             // 到最低可见点，不是整个圆。
             val top = centre.y - radius
             val ringBrush = Brush.verticalGradient(
-                colors = listOf(Color(0xFF2A3A45), Color(0xFF141C22)),
+                colors = listOf(Color(0xFF26343E), Color(0xFF151D23), Color(0xFF10161B)),
                 startY = top,
-                endY = top + thickness * 1.6f,
+                endY = top + thickness * 2.2f,
             )
             drawCircle(ringBrush, radius = radius - thickness / 2f, center = centre, style = Stroke(width = thickness))
+            // 顶缘高光：环带最高处一段很淡的白弧，像玻璃边缘反光。
+            val mid = radius - thickness / 2f
+            drawArc(
+                color = Color.White.copy(alpha = 0.14f),
+                startAngle = 218f,
+                sweepAngle = 104f,
+                useCenter = false,
+                topLeft = Offset(centre.x - mid, centre.y - mid),
+                size = Size(mid * 2f, mid * 2f),
+                style = Stroke(width = stroke * 1.5f, cap = StrokeCap.Round),
+            )
             // 内缘一条淡线收边；外缘用强调色，两层叠出一点发光感。
             drawCircle(line, radius = radius - thickness, center = centre, style = Stroke(width = stroke))
-            drawCircle(SwitcherAccent.copy(alpha = 0.22f), radius = radius, center = centre, style = Stroke(width = stroke * 4f))
+            drawCircle(SwitcherAccent.copy(alpha = 0.18f), radius = radius, center = centre, style = Stroke(width = stroke * 4f))
             drawCircle(SwitcherAccent.copy(alpha = 0.85f), radius = radius, center = centre, style = Stroke(width = stroke))
 
             val pos = pagerState.currentPage + pagerState.currentPageOffsetFraction
@@ -1294,11 +1341,13 @@ private fun SessionWheel(
                 val rad = deg * (PI / 180.0)
                 val dx = sin(rad).toFloat()
                 val dy = -cos(rad).toFloat()
+                // 刻线：和环带外缘同色但只画内侧一段，与环带边缘衔接，统一样式。
                 drawLine(
-                    color = line,
-                    start = Offset(centre.x + dx * (radius - thickness), centre.y + dy * (radius - thickness)),
+                    color = SwitcherAccent.copy(alpha = 0.22f * (1f - abs(deg) / 50f).coerceIn(0f, 1f)),
+                    start = Offset(centre.x + dx * (radius - thickness * 0.5f), centre.y + dy * (radius - thickness * 0.5f)),
                     end = Offset(centre.x + dx * radius, centre.y + dy * radius),
                     strokeWidth = stroke,
+                    cap = StrokeCap.Round,
                 )
             }
 
@@ -1370,9 +1419,13 @@ private fun SessionWheel(
                 Crossfade(targetState = title, animationSpec = tween(180), label = "wheelTitle") { text ->
                     Text(
                         text = text,
+                        // 当前会话名：粗体白字加一点投影，和环带上的页点（强调色胶囊）呼应。
                         color = Color.White,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            shadow = Shadow(color = Color.Black.copy(alpha = 0.45f), offset = Offset(0f, 2f), blurRadius = 6f),
+                        ),
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                        letterSpacing = 0.2.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.widthIn(max = 180.dp),

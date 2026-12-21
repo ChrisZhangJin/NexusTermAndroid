@@ -83,3 +83,15 @@ Wave 4
 - [x] 4. Device test (MI 8 SE, Android 10 / WebView 87, 3 rounds; not covered: selection-based browse, two-finger gestures, mp4, real hardware keyboard) on the plugged-in phone against the test server (md/html/png/json/log/mp3/mp4,
       oversize file, binary-ish file, missing file, GBK file, HTML script toggle, rotate, back stack).
 - [ ] 5. Fix findings (done: marked polyfill for old WebView, iframe links via <base target=_blank>, error wording, directory message, switcher IME focus release), bump version, commit (only when asked).
+
+0.5.1 bugfix
+- [ ] B1. 横屏+外接键盘时终端底部仍显示 NexusTerm 触屏快捷键两行，且白色键盘/输入法工具栏覆盖其上方。期望：终端内连接硬件键盘时隐藏 App 触屏快捷键栏，保留终端显示与物理按键输入，不弹出手机软键盘，释放空间；断开键盘后恢复普通触屏输入界面。需检查外接键盘连接/断开、竖屏/横屏。区分 App 自绘快捷键栏与系统/输入法浮动工具栏（后者的控制方式需验证，不承诺屏蔽系统 UI，不移除远程终端状态显示）。
+  - [~] 已实施（待真机验证）：接着物理键盘时触屏按键栏收起并交还占位、补全条收起，IME 浮条不再把按键栏叫回（Ctrl+Shift+K / 手势 / 点状态行仍可手动叫出）；xterm textarea 设 inputmode=none 避免自动弹软键盘，插上时清掉粘滞 CTRL/ALT；拔掉后恢复按键栏与普通弹键盘流程。鉴权 / 编辑框等原生输入不受影响。输入法自绘浮动工具栏属第三方 UI，不受控制。待测：蓝牙/USB 插拔、竖屏/横屏、切标签、切换器、阅读模式、手势。
+- [ ] B2. 标签自动改名：参考桌面 NexusTerm（`src/lib/context.ts` 的 `autoTitleOf`：Pod > 容器 > tmux 会话，无则回退默认；`src/components/TabBar.tsx`：customTitle || autoTitle || title）。进入 tmux 会话、Docker 容器或 kubectl Pod 时自动改名，离开时恢复；手动命名优先；只用已观察到的上下文，不发送或回放命令。
+  - [~] 已实施（待真机验证）：RemoteContext 新增 kubectl exec 解析与 autoTitleOf（Pod > 容器 > tmux）；标签名 = 手动名 > 观察到的自动名 > 配置名；探测失败不改名，掉线期间保留旧观察。待测：进入/离开 tmux、docker、kubectl 时标签改名与恢复。
+- [ ] B3. 互换触屏快捷键盘上 ↑ 和 END 的位置（按键功能不变）；按下触屏快捷键时轻震一次并高亮该键背景，松开或取消按压后恢复原色。
+  - [~] 已实施（待真机验证）：第一行改为 HOME END ↑；高亮改按 PressInteraction 处理（快速点按也亮，松开留 90ms，滑动翻页取消立即复原，已激活 CTRL/ALT 回到激活色），沿用原有单次震动。待测：快速点按、翻页滑动取消、CTRL/ALT。
+- [~] B4. 首页连接动效优化（SessionListScreen 会话行「连接」）：按下「连接」按钮时即时轻微缩放反馈；连接中状态保持稳定的行与按钮几何，条纹流动在系统动画关闭（动画时长为 0）时静止；不加人为延迟、不做假进度；连接成功/失败后不残留动效；滑动操作、重复点击保护、已连接跳转、鉴权、错误和 SSH/导航行为保持不变。
+- [~] B5. 进入终端时隐藏顶部状态栏（导航条保留，顶边下滑临时呼出，离开终端恢复）。
+- [~] B6. 触屏快捷键栏第 2 页增加「复制会话」键，等同 Ctrl+Shift+T（复制当前连接开新标签）。
+- [~] B7. 任务切换器底部拱桥弧度降低（半径 1.15→1.8 倍屏宽，卡片间距 27°→19°）并美化切换器界面。

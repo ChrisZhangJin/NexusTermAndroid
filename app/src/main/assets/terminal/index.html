@@ -1283,6 +1283,23 @@
       if (ta && document.activeElement !== ta) ta.focus({ preventScroll: true });
     },
 
+    /**
+     * 物理键盘插拔（Kotlin 的 TerminalHandle.setHardKeyboardMode）。接着时给 textarea
+     * 加 inputmode=none：聚焦不再请求软键盘，物理按键照常输入；粘滞 Ctrl/Alt 撤掉，
+     * 免得套到下一个物理按键上。拔掉时去掉属性并撤焦点，下一次点终端走普通的弹键盘流程。
+     */
+    setHardKeyboard: function (on) {
+      var ta = term.textarea;
+      if (on) {
+        ctrlArmed = false;
+        altArmed = false;
+        if (ta) ta.setAttribute("inputmode", "none");
+      } else if (ta) {
+        ta.removeAttribute("inputmode");
+        if (document.activeElement === ta) ta.blur();
+      }
+    },
+
     /** 会话切换器打开：撤掉 textarea 的 DOM 焦点，输入法不再抢硬键盘的 Enter。 */
     blurForSwitcher: function () {
       var ta = term.textarea;
